@@ -1,0 +1,509 @@
+--[[ ===========================================================
+    IQBAL JELEK HUB - Auto Tame Only (GAG2)  |  v3
+    Flow: deteksi pet target -> dekati (Heartbeat, anti balik-balik) -> tame.
+    Referensi: IqbalJelekHubGAG2FIX.lua
+=========================================================== ]]
+
+-- ===== Services =====
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local HttpService      = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+
+-- ===== Util =====
+local function safeCall(fn, ...)
+    if type(fn) ~= "function" then return end
+    local ok, err = pcall(fn, ...)
+    if not ok then warn("[IQBAL JELEK HUB] " .. tostring(err)) end
+end
+
+-- ===== Theme (polos, minim) =====
+local C = {
+    Bg     = Color3.fromRGB(20, 19, 28),
+    Panel  = Color3.fromRGB(30, 28, 42),
+    Accent = Color3.fromRGB(151, 93, 255),
+    Off    = Color3.fromRGB(55, 52, 72),
+    Text   = Color3.fromRGB(236, 235, 245),
+    Sub    = Color3.fromRGB(150, 148, 170),
+}
+
+-- ===== State =====
+local State = {
+    selectedTame = {},   -- name -> true
+    tameInterval = 0.4,
+    autoTame     = false,
+    moveSpeed    = 190,  -- studs/detik menuju pet (slider)
+    maxCost      = 0,    -- 0 = no limit, skip pet yg cost-nya lebih dari ini
+}
+
+-- ===== Config persist =====
+local CONFIG_FILE = "LowHubAutoTame_config.json"
+local function saveConfig()
+    if typeof(writefile) ~= "function" then return end
+    pcall(function()
+        writefile(CONFIG_FILE, HttpService:JSONEncode({
+            selectedTame = State.selectedTame,
+            autoTame     = State.autoTame,
+            moveSpeed    = State.moveSpeed,
+            maxCost      = State.maxCost,
+        }))
+    end)
+end
+local function loadConfig()
+    if typeof(isfile) ~= "function" or not isfile(CONFIG_FILE) then return end
+    pcall(function()
+        local data = HttpService:JSONDecode(readfile(CONFIG_FILE))
+        if type(data) ~= "table" then return end
+        if type(data.selectedTame) == "table" then State.selectedTame = data.selectedTame end
+        if type(data.autoTame) == "boolean" then State.autoTame = data.autoTame end
+        if type(data.moveSpeed) == "number" then State.moveSpeed = data.moveSpeed end
+        if type(data.maxCost) == "number" then State.maxCost = data.maxCost end
+    end)
+end
+loadConfig()
+
+-- ===== Pet list =====
+local KNOWN_PETS = {
+    "Bee","BlackDragon","Bunny","Frog","GoldenDragonfly","IceSerpent",
+    "Monkey","Owl","Raccoon","Robin","Unicorn",
+}
+
+-- ===== Wild pet helpers =====
+local function getSpawnsFolder()
+    local map = workspace:FindFirstChild("Map")
+    if not map then return nil end
+    return map:FindFirstChild("WildPetSpawns")
+end
+
+local function parsePetName(instName)
+    if not instName then return nil end
+    local body = instName:match("^WildPet_(.-)_WildPet_")
+    if body and #body > 0 then return body end
+    body = instName:match("^WildPet_([%w]+)_")
+    return body or instName
+end
+
+local function getModelPos(model)
+    local ok, cf = pcall(function() return model:GetPivot() end)
+    if ok and cf then return cf.Position end
+    local part = model:FindFirstChildWhichIsA("BasePart", true)
+    if part then return part.Position end
+    return nil
+end
+
+-- Coba baca cost/price pet dari attribute atau value child umum.
+-- Return nil kalau memang gak ketemu (artinya gak difilter / dianggap lolos).
+local function getPetCost(model)
+    if not model then return nil end
+    local ok, attr = pcall(function()
+        return model:GetAttribute("Cost") or model:GetAttribute("Price")
+            or model:GetAttribute("Cash") or model:GetAttribute("Value")
+    end)
+    if ok and type(attr) == "number" then return attr end
+
+    local names = { "Cost", "Price", "Cash", "Value" }
+    for _, n in ipairs(names) do
+        local child = model:FindFirstChild(n, true)
+        if child and (child:IsA("IntValue") or child:IsA("NumberValue")) then
+            return child.Value
+        end
+    end
+    return nil
+end
+
+local function scanWildPets()
+    local out = {}
+    local sp = getSpawnsFolder()
+    if not sp then return out end
+    for _, m in ipairs(sp:GetChildren()) do
+        local pos = getModelPos(m)
+        if pos then
+            out[#out+1] = { name = parsePetName(m.Name), model = m, pos = pos, cost = getPetCost(m) }
+        end
+    end
+    return out
+end
+
+-- ===== Character / movement =====
+local function getRoot()
+    local char = LocalPlayer.Character
+    if not char then return nil end
+    return char:FindFirstChild("HumanoidRootPart") or char:FindFirstChildWhichIsA("BasePart")
+end
+
+local function resolveTargetPos(target)
+    if typeof(target) == "Instance" then
+        if target:IsA("Model") then
+            local ok, cf = pcall(function() return target:GetPivot() end)
+            if ok and cf then return cf.Position end
+            local part = target:FindFirstChildWhichIsA("BasePart", true)
+            if part then return part.Position end
+        elseif target:IsA("BasePart") then
+            return target.Position
+        end
+    end
+    return nil
+end
+
+-- Dekati pet TANPA balik-balik:
+-- tiap frame baca posisi pet LIVE, maju kecil (moveSpeed*dt), dipotong ke sisa
+-- jarak supaya tak pernah lewat target (overshoot = penyebab osilasi). Momentum
+-- dinol-kan tiap frame biar karakter gak nyeret/kelempar. Langkah kecil per-frame
+-- = halus + cepat, dan otomatis ngikut pet yang lagi jalan.
+local REACH = 6      -- berhenti kalau sudah sedekat ini (stud)
+local TIMEOUT = 6    -- batas waktu kejar 1 pet (detik), anti nyangkut
+local function moveToPet(target)
+    local t0 = os.clock()
+    while true do
+        local root = getRoot()
+        if not root then return false end
+        local tp = resolveTargetPos(target)
+        if not tp then return false end
+        local goal = tp + Vector3.new(0, 3, 0)
+        local toGo = goal - root.Position
+        local dist = toGo.Magnitude
+        if dist <= REACH then return true end
+        if os.clock() - t0 > TIMEOUT then return false end
+        local dt = RunService.Heartbeat:Wait()
+        local step = math.min(dist, math.max(20, State.moveSpeed) * dt)
+        local nextPos = root.Position + toGo.Unit * step
+        pcall(function()
+            root.AssemblyLinearVelocity = Vector3.zero
+            root.CFrame = CFrame.new(nextPos)
+        end)
+    end
+end
+
+-- Spam collect: tembak semua ProximityPrompt di model berkali-kali dalam burst
+-- cepat (bukan sekali per loop) biar tame langsung kelar. Berhenti lebih awal
+-- kalau model sudah hilang (artinya ke-tame / ke-collect).
+local SPAM_BURST = 10    -- berapa kali fire per panggilan
+local SPAM_GAP   = 0.03  -- jeda antar fire (detik)
+local function spamCollect(model)
+    local prompts = {}
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("ProximityPrompt") then prompts[#prompts+1] = d end
+    end
+    if #prompts == 0 then return end
+    for _ = 1, SPAM_BURST do
+        if not model.Parent then return end
+        for _, pr in ipairs(prompts) do
+            pcall(function() fireproximityprompt(pr) end)
+        end
+        task.wait(SPAM_GAP)
+    end
+end
+
+-- ===== UI helpers =====
+local function corner(inst, r)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, r or 6)
+    c.Parent = inst
+    return c
+end
+
+local function makeDraggable(handle, target)
+    local dragging, startPos, startMouse
+    handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1
+        or i.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            startPos = target.Position
+            startMouse = i.Position
+            i.Changed:Connect(function()
+                if i.UserInputState == Enum.UserInputState.End then dragging = false end
+            end)
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+        or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - startMouse
+            target.Position = UDim2.new(
+                startPos.X.Scale, startPos.X.Offset + d.X,
+                startPos.Y.Scale, startPos.Y.Offset + d.Y)
+        end
+    end)
+end
+
+-- ===== Build GUI =====
+local parent = (gethui and gethui()) or game:GetService("CoreGui")
+local old = parent:FindFirstChild("IQBAL JELEK HUB AutoTame")
+if old then old:Destroy() end
+
+local Gui = Instance.new("ScreenGui")
+Gui.Name = "IQBAL JELEK HUB AutoTame"
+Gui.ResetOnSpawn = false
+Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+Gui.Parent = parent
+
+local Win = Instance.new("Frame")
+Win.Size = UDim2.fromOffset(240, 410)
+Win.Position = UDim2.new(0.5, -120, 0.5, -180)
+Win.BackgroundColor3 = C.Bg
+Win.BorderSizePixel = 0
+Win.Parent = Gui
+corner(Win, 10)
+
+-- Top bar
+local Top = Instance.new("Frame")
+Top.Size = UDim2.new(1, 0, 0, 34)
+Top.BackgroundColor3 = C.Panel
+Top.BorderSizePixel = 0
+Top.Parent = Win
+corner(Top, 10)
+makeDraggable(Top, Win)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -64, 1, 0)
+Title.Position = UDim2.fromOffset(12, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 13
+Title.TextColor3 = C.Accent
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.Text = "Low Hub • Auto Tame"
+Title.Parent = Top
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(26, 26)
+CloseBtn.Position = UDim2.new(1, -32, 0, 4)
+CloseBtn.BackgroundColor3 = C.Off
+CloseBtn.Text = "✕"
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 13
+CloseBtn.TextColor3 = C.Text
+CloseBtn.Parent = Top
+corner(CloseBtn, 6)
+CloseBtn.MouseButton1Click:Connect(function() Gui:Destroy() end)
+
+-- Auto Tame toggle
+local Toggle = Instance.new("TextButton")
+Toggle.Size = UDim2.new(1, -20, 0, 34)
+Toggle.Position = UDim2.fromOffset(10, 42)
+Toggle.BackgroundColor3 = State.autoTame and C.Accent or C.Off
+Toggle.Font = Enum.Font.GothamBold
+Toggle.TextSize = 13
+Toggle.TextColor3 = C.Text
+Toggle.Text = State.autoTame and "Auto Tame: ON" or "Auto Tame: OFF"
+Toggle.AutoButtonColor = false
+Toggle.Parent = Win
+corner(Toggle, 8)
+Toggle.MouseButton1Click:Connect(function()
+    State.autoTame = not State.autoTame
+    Toggle.BackgroundColor3 = State.autoTame and C.Accent or C.Off
+    Toggle.Text = State.autoTame and "Auto Tame: ON" or "Auto Tame: OFF"
+    saveConfig()
+end)
+
+-- ===== Speed slider =====
+local SPD_MIN, SPD_MAX = 20, 300
+local SpeedRow = Instance.new("Frame")
+SpeedRow.Size = UDim2.new(1, -20, 0, 44)
+SpeedRow.Position = UDim2.fromOffset(10, 84)
+SpeedRow.BackgroundColor3 = C.Panel
+SpeedRow.BorderSizePixel = 0
+SpeedRow.Parent = Win
+corner(SpeedRow, 8)
+
+local SpdLabel = Instance.new("TextLabel")
+SpdLabel.Size = UDim2.new(1, -60, 0, 16)
+SpdLabel.Position = UDim2.fromOffset(10, 6)
+SpdLabel.BackgroundTransparency = 1
+SpdLabel.Font = Enum.Font.GothamMedium
+SpdLabel.TextSize = 12
+SpdLabel.TextColor3 = C.Text
+SpdLabel.TextXAlignment = Enum.TextXAlignment.Left
+SpdLabel.Text = "Move Speed"
+SpdLabel.Parent = SpeedRow
+
+local SpdVal = Instance.new("TextLabel")
+SpdVal.Size = UDim2.fromOffset(48, 16)
+SpdVal.Position = UDim2.new(1, -56, 0, 6)
+SpdVal.BackgroundTransparency = 1
+SpdVal.Font = Enum.Font.GothamBold
+SpdVal.TextSize = 12
+SpdVal.TextColor3 = C.Accent
+SpdVal.TextXAlignment = Enum.TextXAlignment.Right
+SpdVal.Text = tostring(math.floor(State.moveSpeed))
+SpdVal.Parent = SpeedRow
+
+local Bar = Instance.new("Frame")
+Bar.Size = UDim2.new(1, -20, 0, 6)
+Bar.Position = UDim2.new(0, 10, 1, -14)
+Bar.BackgroundColor3 = C.Off
+Bar.BorderSizePixel = 0
+Bar.Parent = SpeedRow
+corner(Bar, 3)
+
+local Fill = Instance.new("Frame")
+Fill.BackgroundColor3 = C.Accent
+Fill.BorderSizePixel = 0
+Fill.Size = UDim2.fromScale(math.clamp((State.moveSpeed - SPD_MIN) / (SPD_MAX - SPD_MIN), 0, 1), 1)
+Fill.Parent = Bar
+corner(Fill, 3)
+
+local spdDragging = false
+local function setSpeed(px)
+    if Bar.AbsoluteSize.X <= 0 then return end
+    local rel = math.clamp((px - Bar.AbsolutePosition.X) / Bar.AbsoluteSize.X, 0, 1)
+    local v = math.floor(SPD_MIN + (SPD_MAX - SPD_MIN) * rel)
+    State.moveSpeed = v
+    Fill.Size = UDim2.fromScale(rel, 1)
+    SpdVal.Text = tostring(v)
+end
+Bar.InputBegan:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1
+    or i.UserInputType == Enum.UserInputType.Touch then
+        spdDragging = true
+        setSpeed(i.Position.X)
+    end
+end)
+UserInputService.InputEnded:Connect(function(i)
+    if i.UserInputType == Enum.UserInputType.MouseButton1
+    or i.UserInputType == Enum.UserInputType.Touch then
+        if spdDragging then spdDragging = false saveConfig() end
+    end
+end)
+UserInputService.InputChanged:Connect(function(i)
+    if spdDragging and (i.UserInputType == Enum.UserInputType.MouseMovement
+    or i.UserInputType == Enum.UserInputType.Touch) then
+        setSpeed(i.Position.X)
+    end
+end)
+
+-- ===== Max Cost input =====
+local CostRow = Instance.new("Frame")
+CostRow.Size = UDim2.new(1, -20, 0, 44)
+CostRow.Position = UDim2.fromOffset(10, 134)
+CostRow.BackgroundColor3 = C.Panel
+CostRow.BorderSizePixel = 0
+CostRow.Parent = Win
+corner(CostRow, 8)
+
+local CostLabel = Instance.new("TextLabel")
+CostLabel.Size = UDim2.new(1, -94, 0, 16)
+CostLabel.Position = UDim2.fromOffset(10, 6)
+CostLabel.BackgroundTransparency = 1
+CostLabel.Font = Enum.Font.GothamMedium
+CostLabel.TextSize = 12
+CostLabel.TextColor3 = C.Text
+CostLabel.TextXAlignment = Enum.TextXAlignment.Left
+CostLabel.Text = "Max Cost (0 = No Limit)"
+CostLabel.Parent = CostRow
+
+local CostSub = Instance.new("TextLabel")
+CostSub.Size = UDim2.new(1, -20, 0, 14)
+CostSub.Position = UDim2.fromOffset(10, 24)
+CostSub.BackgroundTransparency = 1
+CostSub.Font = Enum.Font.Gotham
+CostSub.TextSize = 10
+CostSub.TextColor3 = C.Sub
+CostSub.TextXAlignment = Enum.TextXAlignment.Left
+CostSub.Text = "Skip wild pets that cost more than this amount"
+CostSub.Parent = CostRow
+
+local CostBox = Instance.new("TextBox")
+CostBox.Size = UDim2.fromOffset(64, 26)
+CostBox.Position = UDim2.new(1, -74, 0, 9)
+CostBox.BackgroundColor3 = C.Off
+CostBox.Font = Enum.Font.GothamBold
+CostBox.TextSize = 12
+CostBox.TextColor3 = C.Text
+CostBox.PlaceholderText = "0"
+CostBox.Text = tostring(math.floor(State.maxCost))
+CostBox.ClearTextOnFocus = false
+CostBox.Parent = CostRow
+corner(CostBox, 6)
+
+CostBox.FocusLost:Connect(function()
+    local n = tonumber(CostBox.Text)
+    if not n or n < 0 then n = 0 end
+    n = math.floor(n)
+    State.maxCost = n
+    CostBox.Text = tostring(n)
+    saveConfig()
+end)
+
+-- Pet list header
+local ListHdr = Instance.new("TextLabel")
+ListHdr.Size = UDim2.new(1, -20, 0, 16)
+ListHdr.Position = UDim2.fromOffset(12, 186)
+ListHdr.BackgroundTransparency = 1
+ListHdr.Font = Enum.Font.Gotham
+ListHdr.TextSize = 11
+ListHdr.TextColor3 = C.Sub
+ListHdr.TextXAlignment = Enum.TextXAlignment.Left
+ListHdr.Text = "Pilih pet yang mau di-tame:"
+ListHdr.Parent = Win
+
+-- Pet list scroll
+local List = Instance.new("ScrollingFrame")
+List.Size = UDim2.new(1, -20, 1, -214)
+List.Position = UDim2.fromOffset(10, 206)
+List.BackgroundTransparency = 1
+List.BorderSizePixel = 0
+List.ScrollBarThickness = 4
+List.ScrollBarImageColor3 = C.Accent
+List.CanvasSize = UDim2.new()
+List.AutomaticCanvasSize = Enum.AutomaticSize.Y
+List.Parent = Win
+local LL = Instance.new("UIListLayout")
+LL.Padding = UDim.new(0, 4)
+LL.SortOrder = Enum.SortOrder.LayoutOrder
+LL.Parent = List
+
+for _, name in ipairs(KNOWN_PETS) do
+    local row = Instance.new("TextButton")
+    row.Size = UDim2.new(1, -4, 0, 30)
+    row.BackgroundColor3 = State.selectedTame[name] and C.Accent or C.Panel
+    row.Text = "  " .. name
+    row.Font = Enum.Font.GothamMedium
+    row.TextSize = 12
+    row.TextColor3 = C.Text
+    row.TextXAlignment = Enum.TextXAlignment.Left
+    row.AutoButtonColor = false
+    row.Parent = List
+    corner(row, 6)
+    row.MouseButton1Click:Connect(function()
+        if State.selectedTame[name] then
+            State.selectedTame[name] = nil
+        else
+            State.selectedTame[name] = true
+        end
+        row.BackgroundColor3 = State.selectedTame[name] and C.Accent or C.Panel
+        saveConfig()
+    end)
+end
+
+-- ===== Auto Tame loop =====
+task.spawn(function()
+    while Gui.Parent do
+        if State.autoTame then
+            pcall(function()
+                local root = getRoot()
+                if root then
+                    local best, bestD
+                    for _, p in ipairs(scanWildPets()) do
+                        if State.selectedTame[p.name] and p.model and p.model.Parent then
+                            local withinCost = (State.maxCost <= 0) or (not p.cost) or (p.cost <= State.maxCost)
+                            if withinCost then
+                                local d = (p.pos - root.Position).Magnitude
+                                if not bestD or d < bestD then best, bestD = p, d end
+                            end
+                        end
+                    end
+                    if best then
+                        moveToPet(best.model)
+                        spamCollect(best.model)
+                    end
+                end
+            end)
+        end
+        task.wait(State.tameInterval)
+    end
+end)
+
+print("[ IQBAL JELEK HUB] Auto Tame Only (v3) loaded.")
